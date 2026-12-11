@@ -1,0 +1,13 @@
+{
+  "TargetProcesses":["Spotify"],
+  "TriggerProcesses":[],
+  "IgnoredProcesses":["Idle",
+  "SmartDuck",
+  "AudioGoose"],
+  "DuckVolume":0.30,
+  "PeakThreshold":0.08,
+  "CooldownSeconds":1.5,
+  "FadeDownMs":350,
+  "FadeUpMs":1500,
+  "PollIntervalMs":25
+}

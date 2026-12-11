@@ -1,0 +1,14 @@
+# Local builds and user preferences
+/dist/
+/*.exe
+/config.json
+*.pdb
+*.user
+*.suo
+.vs/
+
+# Local tooling and credentials
+.codex/
+.aws/
+.env
+.env.*
