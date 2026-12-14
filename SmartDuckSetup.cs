@@ -8,6 +8,10 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyInformationalVersion("1.1.0")]
+
 namespace SmartDuckSetup
 {
     internal static class ShortcutHelper
@@ -35,11 +39,186 @@ namespace SmartDuckSetup
         }
     }
 
+    internal static class FolderPicker
+    {
+        private const uint FosNoChangeDir = 0x00000008;
+        private const uint FosPickFolders = 0x00000020;
+        private const uint FosForceFileSystem = 0x00000040;
+        private const uint FosPathMustExist = 0x00000800;
+        private const uint SigdnFileSysPath = 0x80058000;
+        private const int ErrorCancelled = unchecked((int)0x800704C7);
+        private static readonly Guid ClsidFileOpenDialog = new Guid("DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7");
+        private static readonly Guid IidShellItem = new Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE");
+
+        [ComImport]
+        [Guid("42F85136-DB7E-439C-85F1-E4075D135FC8")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IFileDialog
+        {
+            [PreserveSig] int Show(IntPtr hwndOwner);
+            void SetFileTypes(uint cFileTypes, IntPtr rgFilterSpec);
+            void SetFileTypeIndex(uint iFileType);
+            void GetFileTypeIndex(out uint piFileType);
+            void Advise(IntPtr pfde, out uint pdwCookie);
+            void Unadvise(uint dwCookie);
+            void SetOptions(uint fos);
+            void GetOptions(out uint pfos);
+            void SetDefaultFolder(IShellItem psi);
+            void SetFolder(IShellItem psi);
+            void GetFolder(out IShellItem ppsi);
+            void GetCurrentSelection(out IShellItem ppsi);
+            void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+            void GetFileName(out IntPtr pszName);
+            void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string pszTitle);
+            void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string pszText);
+            void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string pszLabel);
+            void GetResult(out IShellItem ppsi);
+            void AddPlace(IShellItem psi, int fdap);
+            void SetDefaultExtension([MarshalAs(UnmanagedType.LPWStr)] string pszDefaultExtension);
+            void Close(int hr);
+            void SetClientGuid(ref Guid guid);
+            void ClearClientData();
+            void SetFilter(IntPtr pFilter);
+        }
+
+        [ComImport]
+        [Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IShellItem
+        {
+            void BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
+            void GetParent(out IShellItem ppsi);
+            void GetDisplayName(uint sigdnName, out IntPtr ppszName);
+            void GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);
+            void Compare(IShellItem psi, uint hint, out int piOrder);
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = true)]
+        private static extern int SHCreateItemFromParsingName(
+            [MarshalAs(UnmanagedType.LPWStr)] string pszPath,
+            IntPtr pbc,
+            [MarshalAs(UnmanagedType.LPStruct)] Guid riid,
+            [MarshalAs(UnmanagedType.Interface)] out IShellItem ppv);
+
+        public static string ShowDialog(IWin32Window owner, string title, string initialDirectory)
+        {
+            string selected;
+            if (TryShowExplorerDialog(owner, title, initialDirectory, out selected))
+                return selected;
+
+            using (var fallback = new FolderBrowserDialog())
+            {
+                fallback.Description = title;
+                fallback.SelectedPath = initialDirectory;
+                return fallback.ShowDialog(owner) == DialogResult.OK ? fallback.SelectedPath : null;
+            }
+        }
+
+        private static bool TryCreateShellItem(string directory, out IShellItem item)
+        {
+            item = null;
+            if (string.IsNullOrEmpty(directory))
+                return false;
+            return SHCreateItemFromParsingName(directory, IntPtr.Zero, IidShellItem, out item) == 0 && item != null;
+        }
+
+        internal static bool CanInitializeExplorerDialog(string initialDirectory)
+        {
+            Type type = Type.GetTypeFromCLSID(ClsidFileOpenDialog);
+            if (type == null) return false;
+            object instance = Activator.CreateInstance(type);
+            if (instance == null) return false;
+            IShellItem initialItem = null;
+            IntPtr pathPtr = IntPtr.Zero;
+            try
+            {
+                var dialog = instance as IFileDialog;
+                if (dialog == null) return false;
+                uint options;
+                dialog.GetOptions(out options);
+                dialog.SetOptions(options | FosPickFolders | FosForceFileSystem | FosPathMustExist | FosNoChangeDir);
+                dialog.SetTitle("Choose Installation Folder");
+                dialog.SetOkButtonLabel("Select Folder");
+                if (TryCreateShellItem(initialDirectory, out initialItem))
+                {
+                    dialog.SetFolder(initialItem);
+                    initialItem.GetDisplayName(SigdnFileSysPath, out pathPtr);
+                    string resolved = Marshal.PtrToStringUni(pathPtr);
+                    return !string.IsNullOrEmpty(resolved);
+                }
+                return true;
+            }
+            finally
+            {
+                if (pathPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(pathPtr);
+                if (initialItem != null && Marshal.IsComObject(initialItem)) Marshal.FinalReleaseComObject(initialItem);
+                if (Marshal.IsComObject(instance)) Marshal.FinalReleaseComObject(instance);
+            }
+        }
+
+        private static bool TryShowExplorerDialog(IWin32Window owner, string title, string initialDirectory, out string selectedPath)
+        {
+            selectedPath = null;
+            object dialogObj = null;
+            IShellItem initialItem = null;
+            IShellItem resultItem = null;
+            IntPtr pathPtr = IntPtr.Zero;
+
+            try
+            {
+                Type type = Type.GetTypeFromCLSID(ClsidFileOpenDialog);
+                if (type == null) return false;
+                dialogObj = Activator.CreateInstance(type);
+                var dialog = dialogObj as IFileDialog;
+                if (dialog == null) return false;
+
+                uint options;
+                dialog.GetOptions(out options);
+                dialog.SetOptions(options | FosPickFolders | FosForceFileSystem | FosPathMustExist | FosNoChangeDir);
+                dialog.SetTitle(title);
+                dialog.SetOkButtonLabel("Select Folder");
+
+                if (TryCreateShellItem(initialDirectory, out initialItem))
+                    dialog.SetFolder(initialItem);
+
+                int hr = dialog.Show(owner != null ? owner.Handle : IntPtr.Zero);
+                if (hr == ErrorCancelled)
+                    return true;
+                if (hr != 0)
+                    Marshal.ThrowExceptionForHR(hr);
+
+                dialog.GetResult(out resultItem);
+                if (resultItem == null)
+                    return true;
+
+                resultItem.GetDisplayName(SigdnFileSysPath, out pathPtr);
+                selectedPath = Marshal.PtrToStringUni(pathPtr);
+                return true;
+            }
+            catch
+            {
+                selectedPath = null;
+                return false;
+            }
+            finally
+            {
+                if (pathPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(pathPtr);
+                if (resultItem != null && Marshal.IsComObject(resultItem)) Marshal.FinalReleaseComObject(resultItem);
+                if (initialItem != null && Marshal.IsComObject(initialItem)) Marshal.FinalReleaseComObject(initialItem);
+                if (dialogObj != null && Marshal.IsComObject(dialogObj)) Marshal.FinalReleaseComObject(dialogObj);
+            }
+        }
+    }
+
     internal sealed class SetupForm : Form
     {
         private const string AppName = "SmartDuck";
-        private const string AppVersion = "1.0.0";
+        private const string AppVersion = "1.1.0";
         private const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\SmartDuck";
+        private const string AudioDuckingRegKey = @"Software\Microsoft\Multimedia\Audio";
+        private const string AudioDuckingValueName = "UserDuckingPreference";
+        private const string SavedDuckingExistedValue = "SavedDuckingPreferenceExisted";
+        private const string SavedDuckingValue = "SavedDuckingPreference";
 
         private enum Step
         {
@@ -58,7 +237,6 @@ namespace SmartDuckSetup
         private TextBox _pathBox;
         private CheckBox _desktopChk;
         private CheckBox _startMenuChk;
-        private CheckBox _commChk;
         private CheckBox _launchChk;
         private TextBox _reviewPath;
         private Label _reviewOptions;
@@ -109,6 +287,8 @@ namespace SmartDuckSetup
             {
                 Text = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppName),
                 AccessibleName = "Installation folder",
+                AutoCompleteMode = AutoCompleteMode.SuggestAppend,
+                AutoCompleteSource = AutoCompleteSource.FileSystemDirectories,
                 Bounds = new Rectangle(28, 149, 478, 25),
                 TabIndex = 1
             };
@@ -118,8 +298,7 @@ namespace SmartDuckSetup
 
             _desktopChk = CreateCheckBox("Create a &desktop shortcut", 202, 3);
             _startMenuChk = CreateCheckBox("Create a Start &menu shortcut", 236, 4);
-            _commChk = CreateCheckBox("Turn off automatic &Windows call volume reduction", 270, 5);
-            options.Controls.AddRange(new Control[] { folderLabel, _pathBox, browseBtn, _desktopChk, _startMenuChk, _commChk });
+            options.Controls.AddRange(new Control[] { folderLabel, _pathBox, browseBtn, _desktopChk, _startMenuChk });
 
             var review = CreatePage(Step.Review, "Ready to install SmartDuck",
                 "Review your choices, then select Install.");
@@ -255,22 +434,38 @@ namespace SmartDuckSetup
                 _nextBtn.Focus();
         }
 
+        private static string ResolveInitialBrowseDirectory(string currentPath)
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(currentPath))
+                {
+                    string candidate = Path.GetFullPath(currentPath.Trim());
+                    while (!string.IsNullOrEmpty(candidate))
+                    {
+                        if (Directory.Exists(candidate))
+                            return candidate;
+                        candidate = Path.GetDirectoryName(candidate);
+                    }
+                }
+            }
+            catch { }
+
+            return Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        }
+
         private void BrowseForFolder(object sender, EventArgs e)
         {
-            using (var dialog = new FolderBrowserDialog())
-            {
-                dialog.Description = "Choose a folder for SmartDuck.";
-                dialog.SelectedPath = Directory.Exists(_pathBox.Text)
-                    ? _pathBox.Text
-                    : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-                if (dialog.ShowDialog(this) != DialogResult.OK)
-                    return;
+            string initialDir = ResolveInitialBrowseDirectory(_pathBox.Text);
+            string selected = FolderPicker.ShowDialog(this, "Choose Installation Folder", initialDir);
+            if (string.IsNullOrEmpty(selected))
+                return;
 
-                string selected = dialog.SelectedPath;
-                _pathBox.Text = string.Equals(Path.GetFileName(selected), AppName, StringComparison.OrdinalIgnoreCase)
-                    ? selected
-                    : Path.Combine(selected, AppName);
-            }
+            string trimmed = selected.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string folderName = string.IsNullOrEmpty(trimmed) ? string.Empty : Path.GetFileName(trimmed);
+            _pathBox.Text = string.Equals(folderName, AppName, StringComparison.OrdinalIgnoreCase)
+                ? trimmed
+                : Path.Combine(selected, AppName);
         }
 
         private void OnNext(object sender, EventArgs e)
@@ -320,8 +515,7 @@ namespace SmartDuckSetup
             _reviewOptions.Text = string.Join(Environment.NewLine + Environment.NewLine, new[]
             {
                 _desktopChk.Checked ? "Create a desktop shortcut." : "Skip the desktop shortcut.",
-                _startMenuChk.Checked ? "Create a Start menu shortcut." : "Skip the Start menu shortcut.",
-                _commChk.Checked ? "Turn off automatic Windows call volume reduction." : "Keep the current Windows call volume setting."
+                _startMenuChk.Checked ? "Create a Start menu shortcut." : "Skip the Start menu shortcut."
             });
             ShowStep(Step.Review);
         }
@@ -331,7 +525,6 @@ namespace SmartDuckSetup
             string dir = _installDir;
             bool desktop = _desktopChk.Checked;
             bool startMenu = _startMenuChk.Checked;
-            bool disableCallDucking = _commChk.Checked;
             ShowStep(Step.Installing);
 
             var worker = new Thread(() =>
@@ -339,7 +532,7 @@ namespace SmartDuckSetup
                 Exception failure = null;
                 try
                 {
-                    InstallFiles(dir, desktop, startMenu, disableCallDucking, true);
+                    InstallFiles(dir, desktop, startMenu, true, true);
                 }
                 catch (Exception ex)
                 {
@@ -453,14 +646,42 @@ namespace SmartDuckSetup
                 ShortcutHelper.CreateShortcut(startLnk, targetExe, installDir, icoPath, "SmartDuck - Automatic Music Ducking");
             }
 
+            bool hasDuckingBackupToSave = false;
+            bool prevDuckingExisted = false;
+            int prevDuckingPref = 0;
+
             if (setWindowsCommDoNothing)
             {
                 try
                 {
-                    using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Multimedia\Audio"))
+                    if (registerUninstaller)
+                    {
+                        bool alreadySaved = false;
+                        using (var existingUninstall = Registry.CurrentUser.OpenSubKey(UninstallRegKey))
+                        {
+                            if (existingUninstall != null && existingUninstall.GetValue(SavedDuckingExistedValue) != null)
+                                alreadySaved = true;
+                        }
+
+                        if (!alreadySaved)
+                        {
+                            using (var audioKey = Registry.CurrentUser.OpenSubKey(AudioDuckingRegKey))
+                            {
+                                object raw = audioKey != null ? audioKey.GetValue(AudioDuckingValueName) : null;
+                                if (raw is int)
+                                {
+                                    prevDuckingExisted = true;
+                                    prevDuckingPref = (int)raw;
+                                }
+                            }
+                            hasDuckingBackupToSave = true;
+                        }
+                    }
+
+                    using (var key = Registry.CurrentUser.CreateSubKey(AudioDuckingRegKey))
                     {
                         if (key != null)
-                            key.SetValue("UserDuckingPreference", 3, RegistryValueKind.DWord);
+                            key.SetValue(AudioDuckingValueName, 3, RegistryValueKind.DWord);
                     }
                 }
                 catch { }
@@ -476,6 +697,14 @@ namespace SmartDuckSetup
                             key.SetValue("OwnedConfigPath", cfgDest);
                         else if (!string.Equals(key.GetValue("OwnedConfigPath") as string, cfgDest, StringComparison.OrdinalIgnoreCase))
                             key.DeleteValue("OwnedConfigPath", false);
+                        if (hasDuckingBackupToSave)
+                        {
+                            key.SetValue(SavedDuckingExistedValue, prevDuckingExisted ? 1 : 0, RegistryValueKind.DWord);
+                            if (prevDuckingExisted)
+                                key.SetValue(SavedDuckingValue, prevDuckingPref, RegistryValueKind.DWord);
+                            else
+                                key.DeleteValue(SavedDuckingValue, false);
+                        }
                         key.SetValue("DisplayName", AppName);
                         key.SetValue("DisplayVersion", AppVersion);
                         key.SetValue("Publisher", "SmartDuck");
@@ -505,6 +734,8 @@ namespace SmartDuckSetup
 
             string installDir = null;
             string ownedConfigPath = null;
+            object savedExistedObj = null;
+            object savedPrefObj = null;
             try
             {
                 using (var key = Registry.CurrentUser.OpenSubKey(UninstallRegKey))
@@ -513,6 +744,8 @@ namespace SmartDuckSetup
                     {
                         installDir = key.GetValue("InstallLocation") as string;
                         ownedConfigPath = key.GetValue("OwnedConfigPath") as string;
+                        savedExistedObj = key.GetValue(SavedDuckingExistedValue);
+                        savedPrefObj = key.GetValue(SavedDuckingValue);
                     }
                 }
             }
@@ -520,11 +753,13 @@ namespace SmartDuckSetup
 
             if (string.IsNullOrEmpty(installDir))
             {
-                installDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SmartDuck");
+                installDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppName);
             }
 
             TryDelete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), "SmartDuck.lnk"));
             TryDelete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "SmartDuck.lnk"));
+
+            RestoreWindowsDuckingPreference(savedExistedObj, savedPrefObj);
 
             try { Registry.CurrentUser.DeleteSubKeyTree(UninstallRegKey, false); } catch { }
 
@@ -552,6 +787,32 @@ namespace SmartDuckSetup
                 }
                 catch { }
             }
+        }
+
+        private static void RestoreWindowsDuckingPreference(object savedExistedObj, object savedPrefObj)
+        {
+            if (!(savedExistedObj is int)) return;
+            try
+            {
+                int existed = (int)savedExistedObj;
+                if (existed == 1 && savedPrefObj is int)
+                {
+                    using (var key = Registry.CurrentUser.CreateSubKey(AudioDuckingRegKey))
+                    {
+                        if (key != null)
+                            key.SetValue(AudioDuckingValueName, (int)savedPrefObj, RegistryValueKind.DWord);
+                    }
+                }
+                else if (existed == 0)
+                {
+                    using (var key = Registry.CurrentUser.OpenSubKey(AudioDuckingRegKey, true))
+                    {
+                        if (key != null)
+                            key.DeleteValue(AudioDuckingValueName, false);
+                    }
+                }
+            }
+            catch { }
         }
 
         private static ProcessStartInfo CreateUninstallerCleanup(string installDir)

@@ -7,7 +7,7 @@
   "DuckVolume":0.30,
   "PeakThreshold":0.08,
   "CooldownSeconds":1.5,
-  "FadeDownMs":350,
+  "FadeDownMs":200,
   "FadeUpMs":1500,
   "PollIntervalMs":25
 }

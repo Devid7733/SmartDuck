@@ -8,7 +8,7 @@
   <Identity
     Name="LoemDevid.SmartDuck"
     Publisher="CN=0AF41239-C8B1-49F4-A924-B73C480D146E"
-    Version="1.0.0.0"
+    Version="1.1.0.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
